@@ -57,7 +57,7 @@ class FakeServices:
             assert headers["Authorization"] == "Bearer s3cret"
             if self.invite_down:
                 resp.status_code, resp.text = 500, "boom"
-            if self.refuse_prefill and "prefill" in json:
+            if self.refuse_prefill and "prefill" in json and self.refuse_prefill(json["prefill"]):
                 resp.status_code, resp.text = 400, '{"error":"Enter valid booking prefill details."}'
             resp.json.return_value = {"bookingUrl": f"{LINK}&c={json['clientId']}", "expiresInDays": 7}
         else:
@@ -177,14 +177,26 @@ class Prefill(Base):
         self.assertEqual(booking.prefill_for({"service": "MOVE"}),
                          {"home": {"service": "moving"}})
 
+    def test_refused_home_size_keeps_the_rest_of_the_prefill(self):
+        # The booking site refuses e.g. 31 bedrooms; name, phone and service survive.
+        self.svc.add_client(154959839, "ann@example.com")
+        self.svc.refuse_prefill = lambda p: (p.get("home") or {}).get("bedrooms", 0) > 20
+        status = booking.prepare("ann@example.com", "PHX", time.time(), lead={
+            "name": "Bob Builder", "phone": "4805550123", "sqft": 300, "beds": 31,
+            "baths": 2, "service": "BIWEEKLY"})
+        self.assertEqual(status, "ready")
+        self.assertEqual([i.get("prefill") for i in self.svc.invites()][1], {
+            "name": "Bob Builder", "phone": "+14805550123", "flow": "address-first",
+            "home": {"service": "initial", "frequency": "biweekly"}})
+
     def test_refused_prefill_still_gets_a_link(self):
         self.svc.add_client(154959839, "ann@example.com")
-        self.svc.refuse_prefill = True
+        self.svc.refuse_prefill = lambda p: True
         status = booking.prepare("ann@example.com", "PHX", time.time(),
                                  lead={"sqft": 1500, "service": "WEEKLY"})
         self.assertEqual(status, "ready")
-        self.assertEqual(len(self.svc.invites()), 2)
-        self.assertNotIn("prefill", self.svc.invites()[1])
+        self.assertEqual(len(self.svc.invites()), 3)
+        self.assertNotIn("prefill", self.svc.invites()[2])
 
     def test_whole_bathrooms_are_whole_numbers(self):
         home = booking.prefill_for({"baths": "2.0"})["home"]
@@ -202,8 +214,58 @@ class Prefill(Base):
         booking.prepare("ann@example.com", "PHX", time.time(),
                         lead={"name": "Ann Lee", "sqft": 1500, "service": "WEEKLY"})
         self.assertEqual(self.svc.invites()[0]["prefill"], {
-            "name": "Ann Lee",
+            "name": "Ann Lee", "flow": "address-first",
             "home": {"sqft": 1500, "service": "initial", "frequency": "weekly"}})
+
+
+def phx(day, hour, minute=0):
+    """Epoch seconds for 2026-11-<day> hour:minute Phoenix time (UTC-7, no DST)."""
+    from datetime import datetime, timezone, timedelta
+    return datetime(2026, 11, day, hour, minute, tzinfo=timezone(timedelta(hours=-7))).timestamp()
+
+
+class TextLink(Base):
+    """After-hours PHX leads also get their booking link by text."""
+    # Nov 30 2026 is a Monday; Nov 28 is a Saturday.
+
+    def test_after_hours(self):
+        self.assertFalse(booking.after_hours("PHX", phx(30, 8)))
+        self.assertFalse(booking.after_hours("PHX", phx(30, 17, 59)))
+        self.assertTrue(booking.after_hours("PHX", phx(30, 18)))
+        self.assertTrue(booking.after_hours("PHX", phx(30, 7, 59)))
+        self.assertTrue(booking.after_hours("PHX", phx(28, 12)))   # Saturday
+        self.assertFalse(booking.after_hours("PHX", None))         # unknown: normal text
+
+    def build(self, received, booking_tab=lambda k, m, t: "Hi {name}! Book: {booking_link}"):
+        import add_to_spreadsheet as ats
+        self.svc.add_client(1, "ann@example.com")
+        booking.prepare("ann@example.com", "PHX", received, now=received + 60)
+        with mock.patch.object(ats, "get_text_script", lambda k, m, t: "Hi {name}! Reply to book."), \
+                mock.patch.object(ats, "get_booking_text_script", booking_tab):
+            return ats.build_text("PHX", "weekly", {"name": "Ann", "booking_link": booking.MARKER},
+                                  email="ann@example.com")
+
+    def test_evening_lead_gets_the_link_text(self):
+        self.assertEqual(self.build(phx(30, 19)), (f"Hi Ann! Book: {LINK}&c=1", None))
+
+    def test_weekend_lead_gets_the_link_text(self):
+        self.assertEqual(self.build(phx(28, 11)), (f"Hi Ann! Book: {LINK}&c=1", None))
+
+    def test_business_hours_lead_gets_the_normal_text(self):
+        self.assertEqual(self.build(phx(30, 10)), ("Hi Ann! Reply to book.", None))
+
+    def test_missing_or_blank_link_wording_falls_back_to_the_normal_text(self):
+        def missing(k, m, t):
+            raise ValueError("no tab")
+        self.assertEqual(self.build(phx(30, 19), missing), ("Hi Ann! Reply to book.", None))
+        booking.reset()
+        self.assertEqual(self.build(phx(30, 19), lambda k, m, t: "  "), ("Hi Ann! Reply to book.", None))
+
+    def test_no_link_means_the_normal_text(self):
+        import add_to_spreadsheet as ats
+        with mock.patch.object(ats, "get_text_script", lambda k, m, t: "Hi {name}! Reply to book."):
+            self.assertEqual(ats.build_text("PHX", "weekly", {"name": "Ann"}, email="bob@example.com"),
+                             ("Hi Ann! Reply to book.", None))
 
 
 class Rendering(Base):
@@ -324,7 +386,7 @@ class EmailRun(Base):
         self.svc.add_client(1, "ann@example.com")
         self.run_with(minutes_old=1)
         self.assertEqual(self.svc.invites()[0]["prefill"], {
-            "name": "Ann Lee", "phone": "+14805551234",
+            "name": "Ann Lee", "phone": "+14805551234", "flow": "address-first",
             "home": {"sqft": 1500, "bedrooms": 3, "bathrooms": 2,
                      "service": "initial", "frequency": "weekly"}})
 
