@@ -15,7 +15,7 @@ import re
 from server_price_connect import update_servers
 import unicodedata
 from quoting import batch_get_quotes
-from script_loader import get_email_script, get_text_script, get_title
+from script_loader import get_email_script, get_text_script, get_title, get_booking_text_script
 import ghl_sync
 import booking
 from gmail_auth import get_gmail_credentials
@@ -346,7 +346,7 @@ def revise_list(data, mark, dfw_count, pdx_pricing, dfw_pricing):
             # Building the text must never cost the lead their email.
             try:
                 problems = [] if service_known else [f"unknown service type {raw_service!r}"]
-                sms_text, problem = build_text(market, meta["send_type"], fill)
+                sms_text, problem = build_text(market, meta["send_type"], fill, email=email)
                 if problem:
                     problems.append(problem)
                 ghl_quote = ghl_sync.build_quote(
@@ -724,12 +724,28 @@ def quote_values(sqft, beds, baths, type_clean_numerical, name_first, name_last,
     return fill, meta
 
 
-def build_text(market, send_type, fill):
+def build_text(market, send_type, fill, email=None):
     """
     Fill the scripts sheet's texting wording for this market and service.
     Returns (text, None), or (None, reason) when the text must be held: no
     row, an empty texting cell, or a placeholder this code doesn't supply.
+
+    A lead with a booking link who came in outside staff hours gets the
+    wording from the AUTO TEXT BOOKING SCRIPTS tab, with {booking_link} as the
+    link itself. If that wording is missing or broken, they get the normal
+    text instead (no link) -- the link is a bonus, never a reason to hold.
     """
+    link = booking.text_link_for(email, market) if email else None
+    if link:
+        try:
+            template = get_booking_text_script("quote_text", market, send_type)
+            if template.strip():
+                return template.format(**{**fill, "booking_link": link}).strip(), None
+            logging.warning("Booking text wording is empty for %s %s; sending the normal text",
+                            market, send_type)
+        except (ValueError, KeyError, IndexError) as e:
+            logging.warning("Booking text wording unusable for %s %s (%s); sending the normal text",
+                            market, send_type, e)
     try:
         template = get_text_script("quote_text", market, send_type)
     except ValueError as e:

@@ -206,6 +206,56 @@ class Prefill(Base):
             "home": {"sqft": 1500, "service": "initial", "frequency": "weekly"}})
 
 
+def phx(day, hour, minute=0):
+    """Epoch seconds for 2026-11-<day> hour:minute Phoenix time (UTC-7, no DST)."""
+    from datetime import datetime, timezone, timedelta
+    return datetime(2026, 11, day, hour, minute, tzinfo=timezone(timedelta(hours=-7))).timestamp()
+
+
+class TextLink(Base):
+    """After-hours PHX leads also get their booking link by text."""
+    # Nov 30 2026 is a Monday; Nov 28 is a Saturday.
+
+    def test_after_hours(self):
+        self.assertFalse(booking.after_hours("PHX", phx(30, 8)))
+        self.assertFalse(booking.after_hours("PHX", phx(30, 17, 59)))
+        self.assertTrue(booking.after_hours("PHX", phx(30, 18)))
+        self.assertTrue(booking.after_hours("PHX", phx(30, 7, 59)))
+        self.assertTrue(booking.after_hours("PHX", phx(28, 12)))   # Saturday
+        self.assertFalse(booking.after_hours("PHX", None))         # unknown: normal text
+
+    def build(self, received, booking_tab=lambda k, m, t: "Hi {name}! Book: {booking_link}"):
+        import add_to_spreadsheet as ats
+        self.svc.add_client(1, "ann@example.com")
+        booking.prepare("ann@example.com", "PHX", received, now=received + 60)
+        with mock.patch.object(ats, "get_text_script", lambda k, m, t: "Hi {name}! Reply to book."), \
+                mock.patch.object(ats, "get_booking_text_script", booking_tab):
+            return ats.build_text("PHX", "weekly", {"name": "Ann", "booking_link": booking.MARKER},
+                                  email="ann@example.com")
+
+    def test_evening_lead_gets_the_link_text(self):
+        self.assertEqual(self.build(phx(30, 19)), (f"Hi Ann! Book: {LINK}&c=1", None))
+
+    def test_weekend_lead_gets_the_link_text(self):
+        self.assertEqual(self.build(phx(28, 11)), (f"Hi Ann! Book: {LINK}&c=1", None))
+
+    def test_business_hours_lead_gets_the_normal_text(self):
+        self.assertEqual(self.build(phx(30, 10)), ("Hi Ann! Reply to book.", None))
+
+    def test_missing_or_blank_link_wording_falls_back_to_the_normal_text(self):
+        def missing(k, m, t):
+            raise ValueError("no tab")
+        self.assertEqual(self.build(phx(30, 19), missing), ("Hi Ann! Reply to book.", None))
+        booking.reset()
+        self.assertEqual(self.build(phx(30, 19), lambda k, m, t: "  "), ("Hi Ann! Reply to book.", None))
+
+    def test_no_link_means_the_normal_text(self):
+        import add_to_spreadsheet as ats
+        with mock.patch.object(ats, "get_text_script", lambda k, m, t: "Hi {name}! Reply to book."):
+            self.assertEqual(ats.build_text("PHX", "weekly", {"name": "Ann"}, email="bob@example.com"),
+                             ("Hi Ann! Reply to book.", None))
+
+
 class Rendering(Base):
     def test_marker_becomes_a_left_aligned_link_and_plain_text_gets_the_url(self):
         import add_to_spreadsheet as ats
