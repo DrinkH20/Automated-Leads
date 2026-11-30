@@ -12,7 +12,8 @@ import base64
 from email.mime.text import MIMEText
 import re
 from mapcodes import get_zone
-from add_to_spreadsheet import add_to_spreadsheet, create_draft, mark_lead_texted, has_house_details
+from add_to_spreadsheet import (add_to_spreadsheet, create_draft, mark_lead_texted, has_house_details,
+                                split_name, normalize_service_type)
 from gmail_auth import get_gmail_credentials
 import ghl_sync
 import health_alert
@@ -37,6 +38,14 @@ SEND_EMAILS = True  # ← set to True when ready to send
 # (e.g. a weekday's leads waiting for the evening start) is worked through
 # this many per run; the rest keep their Automations label for the next run.
 MAX_LEADS_PER_RUN = int(os.getenv("MAX_LEADS_PER_RUN", "20"))
+
+
+def booking_details(name, service_type, phone, sqft, bed, bath):
+    """What the PHX booking page is prefilled with (see booking.prefill_for)."""
+    last, first = split_name(name)
+    return {"name": f"{first} {last}".strip(), "phone": phone, "sqft": sqft,
+            "beds": bed, "baths": bath,
+            "service": normalize_service_type(service_type)}
 
 
 def email_markets():
@@ -377,7 +386,9 @@ def run_automation():
                 # lead arrived) for Jobber to create the client, so it can carry
                 # a booking link. A waiting lead isn't marked processed: it keeps
                 # its Automations label and is picked up again next run.
-                if booking.prepare(email, market, msg.get('received')) == "wait":
+                if booking.prepare(email, market, msg.get('received'),
+                                   lead=booking_details(name, service_type, phone,
+                                                        sqft, bed, bath)) == "wait":
                     continue
 
                 # ---- Duplicate Handling ----

@@ -7,7 +7,9 @@ For each lead in a BOOKING_MARKETS market, before its quote email goes out:
      instantly, so for up to BOOKING_WAIT_MINUTES after the lead email arrived
      the lead is held back ("wait") and retried on the next runs.
   2. Ask the booking site for that client's personal link (POST
-     /api/card/invite with the client ID and email; links last 7 days).
+     /api/card/invite with the client ID and email; links last 90 days). The
+     lead's name, phone, home size and service go along as "prefill", so the
+     booking page opens already filled in.
   3. The scripts sheet's {booking_link} placeholder becomes a "Click Here to Book"
      link to it.
 
@@ -45,6 +47,17 @@ LINK_COLOR = "#0077d9"
 _links = {}       # email -> booking URL, for leads in this run that got one
 _decided = {}     # email -> "ready" | "none", so duplicates in a run agree
 _token = {"value": None, "expires": 0}
+
+# The lead form's service type -> the booking page's (service, frequency).
+# Recurring cleans start with an "initial" clean at that frequency; one-time
+# and move cleans have no frequency. (The booking site rejects other values.)
+SERVICE_PREFILL = {
+    "WEEKLY": ("initial", "weekly"),
+    "BIWEEKLY": ("initial", "biweekly"),
+    "MONTHLY": ("initial", "monthly"),
+    "ONETIME": ("one-time", None),
+    "MOVE": ("moving", None),
+}
 
 
 def markets():
@@ -115,11 +128,64 @@ def find_client_id(email):
     return base64.b64decode(newest["id"]).decode().rsplit("/", 1)[-1]
 
 
-def invite_url(client_id, email):
-    resp = requests.post(INVITE_URL, timeout=TIMEOUT, headers={
-        "Authorization": f"Bearer {os.environ['BOOKING_INVITE_SECRET']}",
-        "Content-Type": "application/json",
-    }, json={"clientId": str(client_id), "email": email})
+def _number(value, whole=False):
+    try:
+        n = float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+    if n <= 0:
+        return None
+    return int(round(n)) if whole or n.is_integer() else n
+
+
+def prefill_for(lead):
+    """
+    The booking page's "prefill" for a lead: any of name, phone and home
+    (sqft, bedrooms, bathrooms, service, frequency). Anything missing or
+    unreadable is left out, so the customer fills that part in themselves.
+    lead: dict with name, phone, sqft, beds, baths, service (all optional).
+    """
+    if not lead:
+        return {}
+    prefill = {}
+    name = " ".join((lead.get("name") or "").split())
+    if name:
+        prefill["name"] = name
+    import ghl_sync  # E.164 phone formatting, shared with the texts
+    phone = ghl_sync.normalize_phone(lead.get("phone"))
+    if phone:
+        prefill["phone"] = phone
+    home = {}
+    for key, value in (("sqft", _number(lead.get("sqft"), whole=True)),
+                       ("bedrooms", _number(lead.get("beds"), whole=True)),
+                       ("bathrooms", _number(lead.get("baths")))):
+        if value is not None:
+            home[key] = value
+    service = SERVICE_PREFILL.get(str(lead.get("service") or "").upper())
+    if service:
+        home["service"] = service[0]
+        if service[1]:
+            home["frequency"] = service[1]
+    if home:
+        prefill["home"] = home
+    return prefill
+
+
+def invite_url(client_id, email, lead=None):
+    body = {"clientId": str(client_id), "email": email, "short": True}
+    prefill = prefill_for(lead)
+    if prefill:
+        body["prefill"] = prefill
+    headers = {"Authorization": f"Bearer {os.environ['BOOKING_INVITE_SECRET']}",
+               "Content-Type": "application/json"}
+    resp = requests.post(INVITE_URL, timeout=TIMEOUT, headers=headers, json=body)
+    if resp.status_code == 400 and "prefill" in body:
+        # A detail the booking page didn't accept mustn't cost the lead its
+        # link: ask again without the prefill (the customer fills it in).
+        logging.warning("Booking site refused the prefill for %s (%s); "
+                        "sending the link without it", email, resp.text[:200])
+        body = {k: v for k, v in body.items() if k != "prefill"}
+        resp = requests.post(INVITE_URL, timeout=TIMEOUT, headers=headers, json=body)
     if resp.status_code >= 400:
         raise RuntimeError(f"booking invite -> {resp.status_code}: {resp.text[:200]}")
     url = (resp.json() or {}).get("bookingUrl") or ""
@@ -132,12 +198,13 @@ def invite_url(client_id, email):
 # Used by the email run
 # ---------------------------------------------------------------------------
 
-def prepare(email, market, received=None, now=None):
+def prepare(email, market, received=None, now=None, lead=None):
     """
     Get the booking link for one lead before its email is written. Returns
       "ready" -- got a link; {booking_link} becomes the button
       "wait"  -- not yet: leave the lead queued and try again next run
       "none"  -- send the email without a button
+    lead (optional) is what the booking page is prefilled with; see prefill_for.
     Never raises.
     """
     if market.upper() not in markets():
@@ -164,7 +231,7 @@ def prepare(email, market, received=None, now=None):
         if client_id is None:
             reason = "no Jobber client with this email yet"
         else:
-            _links[key] = invite_url(client_id, email)
+            _links[key] = invite_url(client_id, email, lead)
             _decided[key] = "ready"
             logging.info("Booking link ready for %s (Jobber client %s)", email, client_id)
             return "ready"
