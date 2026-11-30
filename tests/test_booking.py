@@ -33,6 +33,7 @@ class FakeServices:
         self.calls = []
         self.jobber_down = False
         self.invite_down = False
+        self.refuse_prefill = False
 
     def add_client(self, number, *emails, created="2026-11-19T10:00:00Z"):
         self.clients.append({"id": gid(number), "createdAt": created,
@@ -56,6 +57,8 @@ class FakeServices:
             assert headers["Authorization"] == "Bearer s3cret"
             if self.invite_down:
                 resp.status_code, resp.text = 500, "boom"
+            if self.refuse_prefill and "prefill" in json:
+                resp.status_code, resp.text = 400, '{"error":"Enter valid booking prefill details."}'
             resp.json.return_value = {"bookingUrl": f"{LINK}&c={json['clientId']}", "expiresInDays": 7}
         else:
             raise AssertionError(url)
@@ -89,7 +92,7 @@ class Prepare(Base):
     def test_found_client_gets_a_link_for_its_id_and_email(self):
         self.svc.add_client(154959839, "Ann@Example.com")
         self.assertEqual(self.prepare(), "ready")
-        self.assertEqual(self.svc.invites(), [{"clientId": "154959839", "email": "ann@example.com"}])
+        self.assertEqual(self.svc.invites(), [{"clientId": "154959839", "email": "ann@example.com", "short": True}])
         self.assertEqual(booking.link_for("ANN@example.com"), LINK + "&c=154959839")
         self.assertEqual(booking.placeholder("ann@example.com"), booking.MARKER)
 
@@ -155,6 +158,52 @@ class Prepare(Base):
         self.prepare("a@example.com")
         self.prepare("b@example.com")
         self.assertEqual(sum(1 for c in self.svc.calls if c[0] == booking.TOKEN_URL), 1)
+
+
+class Prefill(Base):
+    """The booking page opens with the lead's details already filled in."""
+
+    def test_full_lead(self):
+        self.assertEqual(booking.prefill_for({
+            "name": "Ann  Lee", "phone": "480-555-0123", "sqft": "1,800",
+            "beds": "3", "baths": "2.5", "service": "BIWEEKLY"}), {
+            "name": "Ann Lee", "phone": "+14805550123",
+            "home": {"sqft": 1800, "bedrooms": 3, "bathrooms": 2.5,
+                     "service": "initial", "frequency": "biweekly"}})
+
+    def test_one_time_and_move_have_no_frequency(self):
+        self.assertEqual(booking.prefill_for({"service": "ONETIME"}),
+                         {"home": {"service": "one-time"}})
+        self.assertEqual(booking.prefill_for({"service": "MOVE"}),
+                         {"home": {"service": "moving"}})
+
+    def test_refused_prefill_still_gets_a_link(self):
+        self.svc.add_client(154959839, "ann@example.com")
+        self.svc.refuse_prefill = True
+        status = booking.prepare("ann@example.com", "PHX", time.time(),
+                                 lead={"sqft": 1500, "service": "WEEKLY"})
+        self.assertEqual(status, "ready")
+        self.assertEqual(len(self.svc.invites()), 2)
+        self.assertNotIn("prefill", self.svc.invites()[1])
+
+    def test_whole_bathrooms_are_whole_numbers(self):
+        home = booking.prefill_for({"baths": "2.0"})["home"]
+        self.assertEqual(home, {"bathrooms": 2})
+        self.assertIsInstance(home["bathrooms"], int)
+
+    def test_missing_or_unreadable_parts_are_left_out(self):
+        self.assertEqual(booking.prefill_for({
+            "name": " ", "phone": "12", "sqft": "big", "beds": None,
+            "baths": "0", "service": "SOMETHING"}), {})
+        self.assertEqual(booking.prefill_for(None), {})
+
+    def test_invite_sends_the_prefill(self):
+        self.svc.add_client(154959839, "ann@example.com")
+        booking.prepare("ann@example.com", "PHX", time.time(),
+                        lead={"name": "Ann Lee", "sqft": 1500, "service": "WEEKLY"})
+        self.assertEqual(self.svc.invites()[0]["prefill"], {
+            "name": "Ann Lee",
+            "home": {"sqft": 1500, "service": "initial", "frequency": "weekly"}})
 
 
 class Rendering(Base):
@@ -270,6 +319,14 @@ class EmailRun(Base):
         self.assertEqual(seen["AutomatedEmailSent"], ["m0"])
         self.assertEqual(booking.link_for("ann@example.com"), LINK + "&c=1")
 
+
+    def test_the_run_prefills_the_booking_page_from_the_lead(self):
+        self.svc.add_client(1, "ann@example.com")
+        self.run_with(minutes_old=1)
+        self.assertEqual(self.svc.invites()[0]["prefill"], {
+            "name": "Ann Lee", "phone": "+14805551234",
+            "home": {"sqft": 1500, "bedrooms": 3, "bathrooms": 2,
+                     "service": "initial", "frequency": "weekly"}})
 
     def test_phx_only_run_leaves_other_markets_queued(self):
         self.svc.add_client(1, "ann@example.com")
