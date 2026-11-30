@@ -113,12 +113,16 @@ def get_email_script(key, market, type_):
 # Auto-text wording lives on its own tab: one row per key/type, one column
 # per market. (The market tabs' "texting" column is no longer used.)
 AUTO_TEXT_TAB = "AUTO TEXT SCRIPTS"
+# Same layout; the wording for after-hours PHX leads, with {booking_link}.
+BOOKING_TEXT_TAB = "AUTO TEXT BOOKING SCRIPTS"
 AUTO_TEXT_CACHE = {}
+_TEXT_TAB_CACHES = {AUTO_TEXT_TAB: AUTO_TEXT_CACHE}
 
 
-def load_auto_text_scripts():
-    if AUTO_TEXT_CACHE:
-        return AUTO_TEXT_CACHE
+def load_auto_text_scripts(tab=AUTO_TEXT_TAB):
+    cache = _TEXT_TAB_CACHES.setdefault(tab, {})
+    if cache:
+        return cache
 
     creds = Credentials.from_service_account_file(
         resource_path("credentials/google_secrets.json"),
@@ -127,11 +131,11 @@ def load_auto_text_scripts():
     service = build("sheets", "v4", credentials=creds)
     values = service.spreadsheets().values().get(
         spreadsheetId=SHEET_ID,
-        range=f"'{AUTO_TEXT_TAB}'"
+        range=f"'{tab}'"
     ).execute(num_retries=5).get("values", [])
 
     if not values:
-        return AUTO_TEXT_CACHE
+        return cache
 
     headers = [h.strip().upper() for h in values[0]]
     for row in values[1:]:
@@ -140,21 +144,31 @@ def load_auto_text_scripts():
             for i in range(len(headers))
         }
         key_tuple = (row_dict["KEY"].strip().lower(), row_dict["TYPE"].strip().upper())
-        AUTO_TEXT_CACHE[key_tuple] = {
+        cache[key_tuple] = {
             h: v for h, v in row_dict.items() if h not in ("KEY", "TYPE")
         }
 
-    return AUTO_TEXT_CACHE
+    return cache
 
 
-def get_text_script(key, market, type_):
+def get_text_script(key, market, type_, tab=AUTO_TEXT_TAB):
     market = market.upper()
-    entry = load_auto_text_scripts().get((key.lower(), str(type_).upper()))
+    entry = load_auto_text_scripts(tab).get((key.lower(), str(type_).upper()))
     if entry is None:
-        raise ValueError(f"No auto text script found for key={key}, type={type_}")
+        raise ValueError(f"No auto text script found for key={key}, type={type_} on the {tab} tab")
     if market not in entry:
-        raise ValueError(f"No {market} column on the {AUTO_TEXT_TAB} tab")
+        raise ValueError(f"No {market} column on the {tab} tab")
     return entry[market]
+
+
+def get_booking_text_script(key, market, type_):
+    """The text wording for leads whose text carries their booking link."""
+    try:
+        return get_text_script(key, market, type_, tab=BOOKING_TEXT_TAB)
+    except ValueError:
+        raise
+    except Exception as e:  # e.g. the tab doesn't exist
+        raise ValueError(f"could not read the {BOOKING_TEXT_TAB} tab: {e}")
 
 
 def get_title(key, market, type_):

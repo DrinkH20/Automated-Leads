@@ -30,6 +30,8 @@ import html
 import logging
 import os
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -47,6 +49,11 @@ LINK_COLOR = "#0077d9"
 _links = {}       # email -> booking URL, for leads in this run that got one
 _decided = {}     # email -> "ready" | "none", so duplicates in a run agree
 _token = {"value": None, "expires": 0}
+_received = {}    # email -> when the lead email arrived (epoch seconds)
+
+# Leads that come in outside staff hours also get their booking link by text.
+# Staff hours: Mon-Fri, BOOKING_STAFF_HOURS (default 08:00-18:00), local time.
+MARKET_TZ = {"PDX": "America/Los_Angeles", "DFW": "America/Chicago", "PHX": "America/Phoenix"}
 
 # The lead form's service type -> the booking page's (service, frequency).
 # Recurring cleans start with an "initial" clean at that frequency; one-time
@@ -72,6 +79,7 @@ def reset():
     """Forget this run's links (each cron run is a fresh process; tests aren't)."""
     _links.clear()
     _decided.clear()
+    _received.clear()
 
 
 def _key(email):
@@ -212,6 +220,8 @@ def prepare(email, market, received=None, now=None, lead=None):
     key = _key(email)
     if not key:
         return "none"
+    if received and key not in _received:
+        _received[key] = received
     if key in _decided:
         return _decided[key]
 
@@ -253,6 +263,25 @@ def placeholder(email):
 
 def link_for(email):
     return _links.get(_key(email))
+
+
+def after_hours(market, received):
+    """True if a lead that arrived at `received` came in outside staff hours."""
+    if not received:
+        return False  # unknown: treat as staff hours (normal text, no link)
+    local = datetime.fromtimestamp(received, ZoneInfo(MARKET_TZ.get(market.upper(), "UTC")))
+    if local.weekday() >= 5:
+        return True
+    start, end = (int(h) for h in os.getenv("BOOKING_STAFF_HOURS", "8-18").split("-"))
+    return not (start <= local.hour < end)
+
+
+def text_link_for(email, market):
+    """The booking link to put in this lead's text, or None (normal text)."""
+    url = link_for(email)
+    if url and after_hours(market, _received.get(_key(email))):
+        return url
+    return None
 
 
 def link_html(url):
