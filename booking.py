@@ -27,6 +27,7 @@ Optional: BOOKING_MARKETS=PHX  BOOKING_WAIT_MINUTES=10
 
 import base64
 import html
+import json
 import logging
 import os
 import time
@@ -179,21 +180,46 @@ def prefill_for(lead):
     return prefill
 
 
+HOME_SIZE = ("sqft", "bedrooms", "bathrooms")
+
+
+def _fallbacks(prefill):
+    """
+    What to try, in order, if the booking site refuses a prefill (HTTP 400,
+    e.g. a lead typed 31 bedrooms): the full prefill, then without the home
+    size (keeping name, phone, service), then no prefill at all. A detail the
+    site won't take must never cost the lead its link.
+    """
+    tries = [prefill]
+    home = prefill.get("home") or {}
+    if any(k in home for k in HOME_SIZE):
+        smaller = {k: v for k, v in prefill.items() if k != "home"}
+        rest = {k: v for k, v in home.items() if k not in HOME_SIZE}
+        if rest:
+            smaller["home"] = rest
+        tries.append(smaller)
+    tries.append(None)
+    return tries
+
+
 def invite_url(client_id, email, lead=None):
-    body = {"clientId": str(client_id), "email": email, "short": True}
-    prefill = prefill_for(lead)
-    if prefill:
-        body["prefill"] = prefill
     headers = {"Authorization": f"Bearer {os.environ['BOOKING_INVITE_SECRET']}",
                "Content-Type": "application/json"}
-    resp = requests.post(INVITE_URL, timeout=TIMEOUT, headers=headers, json=body)
-    if resp.status_code == 400 and "prefill" in body:
-        # A detail the booking page didn't accept mustn't cost the lead its
-        # link: ask again without the prefill (the customer fills it in).
-        logging.warning("Booking site refused the prefill for %s (%s); "
-                        "sending the link without it", email, resp.text[:200])
-        body = {k: v for k, v in body.items() if k != "prefill"}
+    prefill = prefill_for(lead)
+    if prefill:
+        # The booking page opens on the address step; the rest is filled in.
+        prefill["flow"] = "address-first"
+    tries = _fallbacks(prefill) if prefill else [None]
+    for n, attempt in enumerate(tries):
+        body = {"clientId": str(client_id), "email": email, "short": True}
+        if attempt:
+            body["prefill"] = attempt
         resp = requests.post(INVITE_URL, timeout=TIMEOUT, headers=headers, json=body)
+        if resp.status_code != 400 or n == len(tries) - 1:
+            break
+        logging.warning("Booking site refused the prefill for %s (%s): %s; trying %s",
+                        email, json.dumps(attempt)[:300], resp.text[:200],
+                        "without the home size" if tries[n + 1] else "without any prefill")
     if resp.status_code >= 400:
         raise RuntimeError(f"booking invite -> {resp.status_code}: {resp.text[:200]}")
     url = (resp.json() or {}).get("bookingUrl") or ""
