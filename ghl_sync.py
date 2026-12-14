@@ -95,7 +95,9 @@ MARKET_TZ = {
     "PHX": "America/Phoenix",  # no daylight saving
 }
 DEFAULT_TEXT_HOURS = "08:00-19:30"   # every day; also when overnight quotes go out
-DEFAULT_WEEKDAY_START = "18:00"      # Mon-Fri, new quotes text from here until the end above
+# Mon-Fri, new quotes text from here until the end above. 08:00 = all day,
+# like weekends (set GHL_WEEKDAY_TEXT_START=18:00 to leave daytime to staff).
+DEFAULT_WEEKDAY_START = "08:00"
 
 BASE_DIR = os.getenv("APP_BASE_DIR", os.path.dirname(os.path.abspath(__file__)))
 LEDGER_PATH = os.path.join(BASE_DIR, "ghl_ledger.sqlite3")
@@ -151,9 +153,10 @@ def send_after(market, since):
     """
     The earliest local time a quote first seen at `since` may be texted.
 
-    Weekends: straight away between 08:00 and 19:30. Weekdays: straight away
-    between 18:00 and 19:30 (staff handle daytime leads). Anything after 19:30,
-    or before 08:00, waits for 08:00 the next morning, weekday or not.
+    Straight away between 08:00 and 19:30, every day. Anything after 19:30,
+    or before 08:00, waits for 08:00 the next morning. (If
+    GHL_WEEKDAY_TEXT_START is later, e.g. 18:00, weekday daytime quotes wait
+    for it.)
     """
     start, end = _text_hours(market)
     local = _local_now(market, since)

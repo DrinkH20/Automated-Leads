@@ -228,6 +228,11 @@ class TextLink(Base):
     """After-hours PHX leads also get their booking link by text."""
     # Nov 30 2026 is a Monday; Nov 28 is a Saturday.
 
+    def test_every_lead_gets_the_link_by_default(self):
+        self.assertTrue(booking.after_hours("PHX", phx(30, 10)))
+        self.assertTrue(booking.after_hours("PHX", None))
+
+    @mock.patch.dict(os.environ, {"BOOKING_STAFF_HOURS": "8-18"})
     def test_after_hours(self):
         self.assertFalse(booking.after_hours("PHX", phx(30, 8)))
         self.assertFalse(booking.after_hours("PHX", phx(30, 17, 59)))
@@ -251,6 +256,7 @@ class TextLink(Base):
     def test_weekend_lead_gets_the_link_text(self):
         self.assertEqual(self.build(phx(28, 11)), (f"Hi Ann! Book: {LINK}&c=1", None))
 
+    @mock.patch.dict(os.environ, {"BOOKING_STAFF_HOURS": "8-18"})
     def test_business_hours_lead_gets_the_normal_text(self):
         self.assertEqual(self.build(phx(30, 10)), ("Hi Ann! Reply to book.", None))
 

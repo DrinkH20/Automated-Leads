@@ -674,7 +674,13 @@ class TextingHours(unittest.TestCase):
     def new_quote_open(self, day, hhmm, market="PDX", tz=PDX):
         return ghl_sync.texting_open(market, self.at(day, hhmm, tz))
 
-    def test_weekday_new_quotes_text_only_6pm_to_730pm(self):
+    def test_weekday_new_quotes_text_8am_to_730pm_by_default(self):
+        for hhmm, expected in [("07:59", False), ("08:00", True), ("12:00", True),
+                               ("17:59", True), ("19:29", True), ("19:30", False)]:
+            self.assertEqual(self.new_quote_open(self.WED, hhmm), expected, hhmm)
+
+    @mock.patch.dict(os.environ, {"GHL_WEEKDAY_TEXT_START": "18:00"})
+    def test_weekday_new_quotes_text_only_6pm_to_730pm_if_set(self):
         for hhmm, expected in [("07:59", False), ("08:00", False), ("12:00", False),
                                ("17:59", False), ("18:00", True), ("19:29", True),
                                ("19:30", False), ("23:00", False)]:
@@ -704,7 +710,8 @@ class TextingHours(unittest.TestCase):
         opening = ghl_sync.next_opening("PDX", since, since=since)
         self.assertEqual((opening.day, opening.hour), (self.SAT, 8))
 
-    def test_weekday_daytime_quote_waits_for_6pm(self):
+    @mock.patch.dict(os.environ, {"GHL_WEEKDAY_TEXT_START": "18:00"})
+    def test_weekday_daytime_quote_waits_for_6pm_if_set(self):
         since = self.at(self.WED, "10:00")
         self.assertFalse(ghl_sync.texting_open("PDX", self.at(self.WED, "17:59"), since=since))
         self.assertTrue(ghl_sync.texting_open("PDX", self.at(self.WED, "18:00"), since=since))
@@ -728,7 +735,8 @@ class TextingHours(unittest.TestCase):
             self.assertFalse(self.new_quote_open(self.SAT, "19:15"))
             self.assertTrue(self.new_quote_open(self.WED, "17:30"))
             self.assertTrue(self.new_quote_open(self.SAT, "08:30", market="DFW"))  # others unchanged
-            self.assertFalse(self.new_quote_open(self.WED, "17:30", market="DFW"))
+            self.assertTrue(self.new_quote_open(self.WED, "16:30", market="DFW"))
+            self.assertFalse(self.new_quote_open(self.WED, "16:30"))
 
 
 class QuietHours(Base):

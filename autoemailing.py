@@ -18,6 +18,8 @@ from gmail_auth import get_gmail_credentials
 import ghl_sync
 import health_alert
 import booking
+import review_drafts
+from quoting import batch_get_quotes
 
 # To Auto run - crontab -e - remove the hash infront of * * * * * cd /opt/quote_engine && /opt/quote_engine/venv/bin/python autoemailing.py >> /opt/quote_engine/automation.log 2>&1
 
@@ -176,6 +178,13 @@ def get_label_ids_by_name(service, label_names):
     return label_map
 
 # def fetch_emails(service, label_id='INBOX', dfw_label_id=None):
+def _thread_info(msg):
+    """The thread and Message-ID of a fetched message, for replying in its thread."""
+    headers = (msg.get('payload') or {}).get('headers') or []
+    message_id = next((h['value'] for h in headers if h['name'].lower() == 'message-id'), None)
+    return {'threadId': msg.get('threadId'), 'message_id': message_id}
+
+
 def fetch_emails(service, label_id, dfw_label_id=None, phx_label_id=None):
 
     pdx_emails = []
@@ -212,6 +221,7 @@ def fetch_emails(service, label_id, dfw_label_id=None, phx_label_id=None):
                         'body': body,
                         'id': message['id'],
                         'received': int(msg.get('internalDate', 0)) / 1000 or None,
+                        **_thread_info(msg),
                     })
 
                     continue
@@ -226,6 +236,7 @@ def fetch_emails(service, label_id, dfw_label_id=None, phx_label_id=None):
                         'body': body,
                         'id': message['id'],
                         'received': int(msg.get('internalDate', 0)) / 1000 or None,
+                        **_thread_info(msg),
                     })
 
                     continue
@@ -238,6 +249,7 @@ def fetch_emails(service, label_id, dfw_label_id=None, phx_label_id=None):
                     'body': body,
                     'id': message['id'],
                     'received': int(msg.get('internalDate', 0)) / 1000 or None,
+                        **_thread_info(msg),
                 })
 
             if not page_token:
@@ -310,6 +322,7 @@ def run_automation():
     processed_message_ids = []
     skipped_message_ids = []
     seen_leads = {}  # email -> lead tuple
+    review_leads = []  # (market, msg, details): out-of-area leads that get a review draft
 
     chart_of_profitable = ['weekly', 'biweekly', 'monthly', 'move', 'onetime']
 
@@ -327,7 +340,7 @@ def run_automation():
             return len(chart_of_profitable)
 
     def process_email_list(email_list, market):
-        nonlocal all_leads, processed_message_ids, skipped_message_ids, seen_leads
+        nonlocal all_leads, processed_message_ids, skipped_message_ids, seen_leads, review_leads
 
         for msg in email_list:
             if 'body' not in msg:
@@ -348,6 +361,19 @@ def run_automation():
                     # outside the service zone. That is permanent, not a
                     # transient failure, so retrying it every minute would
                     # never succeed. File it for review and unqueue it.
+                    # In review-draft markets (PHX) it also gets a draft reply
+                    # holding the quote email and text, for someone to check
+                    # and send by hand. It waits for its booking link first.
+                    if market in review_drafts.markets():
+                        details = parse_email_details(get_cleaned_body(msg['body']), market,
+                                                      ignore_zone=True)
+                        if details and has_house_details(*details[3:6]):
+                            r_name, r_type, r_email, r_sqft, r_bed, r_bath, _, r_phone = details[:8]
+                            if booking.prepare(r_email, market, msg.get('received'),
+                                               lead=booking_details(r_name, r_type, r_phone,
+                                                                    r_sqft, r_bed, r_bath)) == "wait":
+                                continue
+                            review_leads.append((market, msg, details))
                     skipped_message_ids.append(msg['id'])
                     continue
 
@@ -547,6 +573,10 @@ def run_automation():
     # leads are emailed or labelled. Off unless GHL_SYNC is set in .env.
     ghl_sync.sync_quotes(ghl_quotes, on_sent=mark_lead_texted)
 
+    # ---- Review drafts for out-of-area leads (nothing is sent) ----
+    for r_market, r_msg, r_details in review_leads:
+        review_drafts.create(service, r_market, r_msg, r_details, batch_get_quotes)
+
     # ---- Remove Label After Processing ----
     # Emailed leads, out-of-zone leads and leads missing house details all
     # leave the queue; only the label they land on differs. Anything still carrying Automations after this
@@ -567,7 +597,7 @@ def run_automation():
     # and unrecoverable.
 
 
-def parse_email_details(text, mark):
+def parse_email_details(text, mark, ignore_zone=False):
     import re
 
     # Normalize HTML breaks and spacing
@@ -677,6 +707,8 @@ def parse_email_details(text, mark):
     # Get zone safely
     zone = get_zone(address, mark)
     if not zone or zone[0] in ("NA", "", None):
+        if ignore_zone:  # the details anyway, for a review draft
+            return name, service_type, email, sqft, bed, bath, None, phone, campaign_value, source_value
         logging.debug(f"Skipping lead outside service zone: {name}")
         print(zone)
         return
