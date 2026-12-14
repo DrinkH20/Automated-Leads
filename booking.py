@@ -52,8 +52,9 @@ _decided = {}     # email -> "ready" | "none", so duplicates in a run agree
 _token = {"value": None, "expires": 0}
 _received = {}    # email -> when the lead email arrived (epoch seconds)
 
-# Leads that come in outside staff hours also get their booking link by text.
-# Staff hours: Mon-Fri, BOOKING_STAFF_HOURS (default 08:00-18:00), local time.
+# Which leads also get their booking link by text. Unset BOOKING_STAFF_HOURS
+# (the default): every lead. BOOKING_STAFF_HOURS=8-18: only leads that come in
+# outside Mon-Fri 08:00-18:00 local time (when staff were quoting by hand).
 MARKET_TZ = {"PDX": "America/Los_Angeles", "DFW": "America/Chicago", "PHX": "America/Phoenix"}
 
 # The lead form's service type -> the booking page's (service, frequency).
@@ -293,12 +294,15 @@ def link_for(email):
 
 def after_hours(market, received):
     """True if a lead that arrived at `received` came in outside staff hours."""
+    hours = os.getenv("BOOKING_STAFF_HOURS", "").strip()
+    if not hours:
+        return True  # no staff hours: every lead counts
     if not received:
         return False  # unknown: treat as staff hours (normal text, no link)
     local = datetime.fromtimestamp(received, ZoneInfo(MARKET_TZ.get(market.upper(), "UTC")))
     if local.weekday() >= 5:
         return True
-    start, end = (int(h) for h in os.getenv("BOOKING_STAFF_HOURS", "8-18").split("-"))
+    start, end = (int(h) for h in hours.split("-"))
     return not (start <= local.hour < end)
 
 
